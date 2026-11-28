@@ -211,8 +211,13 @@ def main(use_browser=False):
         g.get_points()
         
         # 3. Log
-        success = isinstance(msg, str) and (msg.startswith('Checkin! Got ') or msg == "Today's observation logged. Return tomorrow for more points.")
-        if success and msg.startswith('Checkin! Got '):
+        new_checkin = (
+            bool(use_browser and res and res.get('new_checkin'))
+            or (isinstance(msg, str) and msg.startswith('Checkin! Got '))
+        )
+        already_checked_in = msg == "Today's observation logged. Return tomorrow for more points."
+        success = new_checkin or already_checked_in
+        if new_checkin:
             log('✅ 本次新增签到')
         elif success:
             log('ℹ️ 今天已有签到记录')

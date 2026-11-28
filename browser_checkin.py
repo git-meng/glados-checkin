@@ -1,6 +1,8 @@
 """Use the official check-in page in a temporary Chromium session."""
 
+from datetime import datetime
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error, TimeoutError, sync_playwright
 
@@ -9,6 +11,8 @@ SESSION_COOKIES = {'gld:sess', 'gld:sess.sig', 'koa:sess', 'koa:sess.sig'}
 ORIGIN = 'https://glados.cloud'
 CHECKIN_PAGE = f'{ORIGIN}/console/checkin'
 VERIFICATION_REQUIRED = 'Cloudflare verification failed or requires manual interaction.'
+ALREADY_CHECKED_IN = "Today's observation logged. Return tomorrow for more points."
+CHECKIN_TIMEZONE = 'Asia/Shanghai'
 
 
 def session_cookies(header):
@@ -32,6 +36,20 @@ def is_checkin_response(response):
     )
 
 
+def find_daily_checkin(page, day):
+    """Read the official points ledger after its entries have loaded."""
+    page.get_by_role('button', name='Points history', exact=True).click(timeout=12_000)
+    table = page.get_by_role('table').filter(has=page.get_by_text('Action', exact=True))
+    table.get_by_role('row').nth(1).wait_for(state='visible', timeout=12_000)
+    row = table.get_by_role('row').filter(
+        has=page.get_by_role('cell', name=day, exact=True)
+    ).filter(has=page.get_by_role('cell', name='checkin', exact=True))
+    if not row.count():
+        return None
+    change = row.first.get_by_role('cell').nth(1).inner_text().replace(' ', '').strip()
+    return change.lstrip('+') if change.lstrip('+').isdigit() else ''
+
+
 def browser_checkin(cookie):
     cookies = session_cookies(cookie)
     if not cookies:
@@ -40,7 +58,7 @@ def browser_checkin(cookie):
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
-            context = browser.new_context()
+            context = browser.new_context(locale='en-US', timezone_id=CHECKIN_TIMEZONE)
             try:
                 context.add_cookies(cookies)
                 page = context.new_page()
@@ -49,6 +67,7 @@ def browser_checkin(cookie):
                 )
                 if navigation and navigation.headers.get('cf-mitigated') == 'challenge':
                     return {'message': VERIFICATION_REQUIRED}
+                day = datetime.now(ZoneInfo(CHECKIN_TIMEZONE)).date().isoformat()
                 button = page.get_by_role('button', name='Checkin', exact=True).or_(
                     page.get_by_role('button', name='签到', exact=True)
                 )
@@ -59,27 +78,49 @@ def browser_checkin(cookie):
                         return {'message': '签到页跳转到其他站点，已停止。'}
                     if any(frame.is_visible() for frame in challenge.all()):
                         return {'message': VERIFICATION_REQUIRED}
-                    with page.expect_response(is_checkin_response, timeout=25_000) as observed:
-                        button.click(timeout=10_000)
                 except TimeoutError:
                     if any(frame.is_visible() for frame in challenge.all()):
                         return {'message': VERIFICATION_REQUIRED}
                     if urlsplit(page.url).path.startswith(('/login', '/authenticate')):
                         return {'message': '官网要求重新登录。请检查 GLADOS_COOKIE。'}
-                    return {'message': '浏览器签到超时，未收到签到响应。'}
+                    return {'message': '浏览器签到超时，未找到签到按钮。'}
 
-                response = observed.value
-                if response.headers.get('cf-mitigated') == 'challenge':
-                    return {'message': VERIFICATION_REQUIRED}
-                if not response.ok:
-                    return {'message': f'官网签到请求失败（HTTP {response.status}）。'}
                 try:
-                    result = response.json()
-                except (ValueError, Error):
-                    return {'message': '官网签到响应无法解析。'}
-                if isinstance(result, dict):
-                    return result
-                return {'message': '官网签到响应格式不正确。'}
+                    if find_daily_checkin(page, day) is not None:
+                        return {'message': ALREADY_CHECKED_IN}
+                except TimeoutError:
+                    return {'message': '无法读取官网积分明细，未提交签到。'}
+
+                page.reload(wait_until='domcontentloaded', timeout=25_000)
+                result = {}
+                try:
+                    with page.expect_response(is_checkin_response, timeout=25_000) as observed:
+                        button.click(timeout=10_000)
+                    response = observed.value
+                    if response.headers.get('cf-mitigated') == 'challenge':
+                        return {'message': VERIFICATION_REQUIRED}
+                    payload = response.json()
+                    if isinstance(payload, dict):
+                        result = payload
+                except (Error, ValueError):
+                    # The official page can submit successfully through a different endpoint.
+                    pass
+                if any(frame.is_visible() for frame in challenge.all()):
+                    return {'message': VERIFICATION_REQUIRED}
+                if str(result.get('message', '')).lower().startswith('cloudflare verification failed'):
+                    return {'message': VERIFICATION_REQUIRED}
+
+                page.reload(wait_until='domcontentloaded', timeout=25_000)
+                try:
+                    points = find_daily_checkin(page, day)
+                except TimeoutError:
+                    points = None
+                if points is not None:
+                    if result.get('message') == ALREADY_CHECKED_IN:
+                        return {'message': ALREADY_CHECKED_IN}
+                    message = f'官网积分明细已记录签到，增加 {points} 积分。' if points else '官网积分明细已记录签到。'
+                    return {'message': message, 'new_checkin': True}
+                return {'message': '提交后未能从官网积分明细确认当天的签到记录。'}
             finally:
                 context.close()
     except TimeoutError:
