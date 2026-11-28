@@ -184,7 +184,10 @@ def pushplus(token, title, content):
     except:
         log("❌ PushPlus 推送失败")
 
-def main():
+def main(use_browser=False):
+    if use_browser:
+        from browser_checkin import browser_checkin
+
     log("🚀 2026 GLaDOS Checkin Starting...")
     cookies = get_cookies()
     if not cookies: sys.exit(1)
@@ -197,7 +200,7 @@ def main():
         g = GLaDOS(cookie)
         
         # 1. Checkin
-        res = g.checkin()
+        res = browser_checkin(cookie) if use_browser else g.checkin()
         msg = res.get('message', 'Failure') if res else "Network Error"
         if requires_browser_verification(msg):
             browser_verification_required = True
@@ -209,7 +212,12 @@ def main():
         
         # 3. Log
         success = isinstance(msg, str) and (msg.startswith('Checkin! Got ') or msg == "Today's observation logged. Return tomorrow for more points.")
-        log('✅ 签到成功' if success else '❌ 签到失败')
+        if success and msg.startswith('Checkin! Got '):
+            log('✅ 本次新增签到')
+        elif success:
+            log('ℹ️ 今天已有签到记录')
+        else:
+            log('❌ 签到失败')
         log(f"用户: {g.email} | 积分: {g.points} | 天数: {g.left_days} | 结果: {msg}")
         
         if success: success_cnt += 1
@@ -258,4 +266,4 @@ def main():
         sys.exit(1)
 
 if __name__ == '__main__':
-    main()
+    main(use_browser='--browser' in sys.argv[1:])

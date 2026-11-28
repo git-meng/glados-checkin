@@ -26,14 +26,16 @@ jobs:
           cache: 'pip'
 
       - name: Install Dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
 
       - name: Run Checkin
         id: checkin
         continue-on-error: true
         run: |
           status=0
-          python checkin.py || status=$?
+          python checkin.py --browser || status=$?
           if [ "$status" -eq 2 ]; then
             echo "requires_browser=true" >> "$GITHUB_OUTPUT"
           fi
@@ -48,7 +50,7 @@ jobs:
         run: |
           echo "First attempt failed, retrying in 60s..."
           sleep 60
-          python checkin.py
+          python checkin.py --browser
         timeout-minutes: 5
         env:
           GLADOS_COOKIE: ${{ secrets.GLADOS_COOKIE }}
