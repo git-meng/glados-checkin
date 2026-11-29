@@ -1,6 +1,8 @@
 """Use the official check-in page in a temporary Chromium session."""
 
 from datetime import datetime
+import re
+from time import monotonic
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -14,6 +16,11 @@ VERIFICATION_REQUIRED = 'Cloudflare verification failed or requires manual inter
 ALREADY_CHECKED_IN = "Today's observation logged. Return tomorrow for more points."
 CHECKIN_TIMEZONE = 'Asia/Shanghai'
 SUBMISSION_TIMEOUT_MS = 90_000
+SUBMISSION_ERRORS = {
+    'Human verification timed out.': 'Cloudflare verification failed: 官网的人机验证超时。',
+    'Human verification failed to load': '官网的人机验证组件未加载。',
+    'This attempt was not recorded': '官网明确提示本次签到未入账。',
+}
 
 
 def session_cookies(header):
@@ -62,6 +69,23 @@ def find_daily_checkin(page, day):
         heading.wait_for(state='hidden', timeout=5_000)
 
 
+def observe_submission(page, responses):
+    """Observe the site's response or visible result without interacting with verification."""
+    markers = {
+        message: page.get_by_text(re.compile(re.escape(marker)))
+        for marker, message in SUBMISSION_ERRORS.items()
+    }
+    deadline = monotonic() + SUBMISSION_TIMEOUT_MS / 1000
+    while monotonic() < deadline:
+        if responses:
+            return responses[0], None
+        for message, locator in markers.items():
+            if any(match.is_visible() for match in locator.all()):
+                return None, message
+        page.wait_for_timeout(500)
+    return None, None
+
+
 def browser_checkin(cookie):
     cookies = session_cookies(cookie)
     if not cookies:
@@ -106,6 +130,7 @@ def browser_checkin(cookie):
                 request_stage = '未观察到官网发起请求'
                 challenge_status = None
                 widget_failures = 0
+                submission_responses = []
 
                 def record_request(request):
                     nonlocal request_stage
@@ -120,6 +145,8 @@ def browser_checkin(cookie):
                     nonlocal challenge_status
                     if is_checkin_request(response.request, '/challenge'):
                         challenge_status = response.status
+                    elif is_checkin_response(response):
+                        submission_responses.append(response)
 
                 def record_failed_request(request):
                     nonlocal widget_failures
@@ -130,19 +157,22 @@ def browser_checkin(cookie):
                 page.on('requestfailed', record_failed_request)
                 result = {}
                 response_status = None
+                site_message = None
                 try:
-                    with page.expect_response(is_checkin_response, timeout=SUBMISSION_TIMEOUT_MS) as observed:
-                        button.click(timeout=10_000)
-                    response = observed.value
-                    response_status = response.status
-                    if response.headers.get('cf-mitigated') == 'challenge':
-                        return {'message': VERIFICATION_REQUIRED}
-                    payload = response.json()
-                    if isinstance(payload, dict):
-                        result = payload
+                    button.click(timeout=10_000)
+                    response, site_message = observe_submission(page, submission_responses)
+                    if response is not None:
+                        response_status = response.status
+                        if response.headers.get('cf-mitigated') == 'challenge':
+                            return {'message': VERIFICATION_REQUIRED}
+                        payload = response.json()
+                        if isinstance(payload, dict):
+                            result = payload
                 except (Error, ValueError):
                     # The official page can submit successfully through a different endpoint.
                     pass
+                if site_message:
+                    return {'message': site_message}
                 if any(frame.is_visible() for frame in challenge.all()):
                     return {'message': VERIFICATION_REQUIRED}
                 if str(result.get('message', '')).lower().startswith('cloudflare verification failed'):
