@@ -69,7 +69,7 @@ def browser_checkin(cookie):
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
+            browser = playwright.chromium.launch(channel='chromium')
             context = browser.new_context(locale='en-US', timezone_id=CHECKIN_TIMEZONE)
             try:
                 context.add_cookies(cookies)
@@ -104,6 +104,8 @@ def browser_checkin(cookie):
                     return {'message': '无法读取官网积分明细，未提交签到。'}
 
                 request_stage = '未观察到官网发起请求'
+                challenge_status = None
+                widget_failures = 0
 
                 def record_request(request):
                     nonlocal request_stage
@@ -113,6 +115,19 @@ def browser_checkin(cookie):
                         request_stage = '官网已提交签到'
 
                 page.on('request', record_request)
+
+                def record_response(response):
+                    nonlocal challenge_status
+                    if is_checkin_request(response.request, '/challenge'):
+                        challenge_status = response.status
+
+                def record_failed_request(request):
+                    nonlocal widget_failures
+                    if urlsplit(request.url).hostname == 'challenges.cloudflare.com':
+                        widget_failures += 1
+
+                page.on('response', record_response)
+                page.on('requestfailed', record_failed_request)
                 result = {}
                 response_status = None
                 try:
@@ -146,7 +161,9 @@ def browser_checkin(cookie):
                 status = f'（HTTP {response_status}）' if response_status is not None else ''
                 code = result.get('code')
                 code_info = f'（官网结果码 {code}）' if type(code) is int else ''
-                return {'message': f'{request_stage}{status}{code_info}，官网积分明细没有当天的签到记录。'}
+                challenge_info = f'，验证入口 HTTP {challenge_status}' if challenge_status is not None else ''
+                widget_info = f'，Cloudflare 资源请求失败 {widget_failures} 次' if widget_failures else ''
+                return {'message': f'{request_stage}{status}{code_info}{challenge_info}{widget_info}，官网积分明细没有当天的签到记录。'}
             finally:
                 context.close()
     except TimeoutError:
